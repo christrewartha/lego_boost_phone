@@ -1,12 +1,13 @@
 # /// script
 # requires-python = ">=3.10,<3.14"
-# dependencies = ["pylgbst", "bleak", "pygame-ce"]
+# dependencies = ["pylgbst", "bleak", "pygame-ce", "opencv-python-headless"]
 # ///
 """
 Drive the LEGO Boost MTR4 (tracked rover) with keyboard or gamepad.
 
     uv run drive.py                 # connect to the hub and drive
     uv run drive.py --no-hub        # try the controls without a hub
+    uv run drive.py --camera 192.168.1.50:8080   # show the phone's IP Webcam feed
 
 Keyboard (the pygame window must have focus):
     W/S or Up/Down      forward / back
@@ -14,6 +15,8 @@ Keyboard (the pygame window must have focus):
     Shift               full speed
     Q/E                 tool motor (external motor, if attached)
     Space               stop
+    M                   switch gamepad mode
+    H                   hide / show the info box
     Esc                 quit
 
 Gamepad (Xbox / PlayStation / most others via SDL's controller mapping).
@@ -202,26 +205,77 @@ def pad_readout(pad):
 
 # ---------------------------------------------------------------------------- ui
 
-def draw(screen, font, big_font, mode, left, right, tool, info_lines):
-    screen.fill((24, 24, 28))
+TEXT = (230, 230, 235)
+DIM = (170, 170, 180)
+ACCENT = (240, 200, 90)
+
+
+def panel(screen, rect, alpha=150):
+    """Translucent dark box so text stays readable over the video."""
+    box = pygame.Surface(rect.size, pygame.SRCALPHA)
+    box.fill((0, 0, 0, alpha))
+    screen.blit(box, rect.topleft)
+
+
+def draw_video(screen, font, cam):
     w, h = screen.get_size()
-    title, desc = ("TANK MODE", "left stick = left track, right stick = right track") if mode == "tank" \
-        else ("STICK MODE", "left stick drives and steers")
-    screen.blit(big_font.render(title, True, (240, 200, 90)), (20, 12))
-    screen.blit(font.render(desc, True, (200, 180, 120)), (20, 36))
-    mid = 160
+    frame, age = cam.latest() if cam else (None, None)
+    if frame is None:
+        msg = f"Camera: {cam.status}  ({cam.source})" if cam else \
+            "No camera - run with --camera <phone-ip>:8080"
+        text = font.render(msg, True, DIM)
+        screen.blit(text, text.get_rect(center=(w // 2, h // 2)))
+        return
+    fh, fw = frame.shape[:2]
+    surf = pygame.image.frombuffer(frame.tobytes(), (fw, fh), "RGB")
+    scale = min(w / fw, h / fh)   # fit the window, keep aspect ratio
+    size = (int(fw * scale), int(fh * scale))
+    surf = pygame.transform.smoothscale(surf, size)
+    screen.blit(surf, surf.get_rect(center=(w // 2, h // 2)))
+    if age > 1.0:
+        text = font.render(f"NO SIGNAL - last frame {age:.0f}s ago", True, (255, 120, 100))
+        rect = text.get_rect(center=(w // 2, 80))
+        panel(screen, rect.inflate(20, 10))
+        screen.blit(text, rect)
+
+
+def draw_bars(screen, font, left, right, tool):
+    w, h = screen.get_size()
+    bar_h, gap = 90, 56
+    x0 = w - 3 * gap - 10
+    mid = h - bar_h // 2 - 40
+    panel(screen, pygame.Rect(x0 - 12, mid - bar_h // 2 - 10, 3 * gap + 16, bar_h + 44))
     for i, (label, v) in enumerate((("L", left), ("R", right), ("Tool", tool))):
-        x = 60 + i * 110
-        pygame.draw.rect(screen, (60, 60, 70), (x, mid - 100, 40, 200), 1)
-        bar = int(v * 100)
+        x = x0 + i * gap
+        pygame.draw.rect(screen, (90, 90, 100), (x, mid - bar_h // 2, 30, bar_h), 1)
+        bar = int(v * bar_h / 2)
         colour = (90, 200, 120) if v >= 0 else (220, 110, 90)
         if bar > 0:
-            pygame.draw.rect(screen, colour, (x + 1, mid - bar, 38, bar))
+            pygame.draw.rect(screen, colour, (x + 1, mid - bar, 28, bar))
         elif bar < 0:
-            pygame.draw.rect(screen, colour, (x + 1, mid, 38, -bar))
-        screen.blit(font.render(f"{label} {v:+.2f}", True, (220, 220, 220)), (x - 10, mid + 110))
-    for i, line in enumerate(info_lines):
-        screen.blit(font.render(line, True, (170, 170, 180)), (20, h - 22 * (len(info_lines) - i) - 8))
+            pygame.draw.rect(screen, colour, (x + 1, mid, 28, -bar))
+        screen.blit(font.render(f"{label}", True, TEXT), (x, mid + bar_h // 2 + 6))
+
+
+def draw(screen, font, big_font, cam, mode, left, right, tool, info_lines):
+    screen.fill((18, 18, 22))
+    draw_video(screen, font, cam)
+
+    title, desc = ("TANK MODE", "left stick = left track, right stick = right track") if mode == "tank" \
+        else ("STICK MODE", "left stick drives and steers")
+    t, d = big_font.render(title, True, ACCENT), font.render(desc, True, TEXT)
+    panel(screen, pygame.Rect(8, 8, max(t.get_width(), d.get_width()) + 20, 56))
+    screen.blit(t, (18, 14))
+    screen.blit(d, (18, 38))
+
+    w, h = screen.get_size()
+    lines = [font.render(line, True, DIM) for line in info_lines]
+    box_h = 22 * len(lines) + 12
+    panel(screen, pygame.Rect(8, h - box_h - 8, max(l.get_width() for l in lines) + 20, box_h))
+    for i, line in enumerate(lines):
+        screen.blit(line, (18, h - box_h + 22 * i))
+
+    draw_bars(screen, font, left, right, tool)
     pygame.display.flip()
 
 
@@ -238,6 +292,10 @@ def main():
     p.add_argument("--swap", action="store_true", help="swap motors A and B (if left/right are mixed up)")
     p.add_argument("--mode", choices=MODES, default="stick",
                    help="gamepad driving mode (switch live with Start/Options or M)")
+    p.add_argument("--camera", metavar="URL",
+                   help="phone camera, e.g. 192.168.1.50:8080 (IP Webcam app); '0' = local webcam")
+    p.add_argument("--rotate", type=int, choices=(0, 90, 180, 270), default=0,
+                   help="rotate the camera image clockwise")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args()
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
@@ -246,9 +304,15 @@ def main():
     worker = MotorWorker(hub, args.invert_left, args.invert_right, args.swap)
     worker.start()
 
+    cam = None
+    if args.camera:
+        from camera import Camera
+        cam = Camera(args.camera, rotate=args.rotate)
+        cam.start()
+
     pygame.init()
     sdl_controller.init()
-    screen = pygame.display.set_mode((520, 440))
+    screen = pygame.display.set_mode((960, 720), pygame.RESIZABLE)
     pygame.display.set_caption("Boost MTR drive" + (" (no hub)" if hub is None else ""))
     font = pygame.font.SysFont(None, 22)
     big_font = pygame.font.SysFont(None, 24, bold=True)
@@ -256,6 +320,7 @@ def main():
 
     pads = {}
     mode = args.mode
+    show_info = True
 
     def toggle_mode():
         nonlocal mode
@@ -271,6 +336,8 @@ def main():
                     running = False
                 elif ev.type == pygame.KEYDOWN and ev.key == pygame.K_m:
                     toggle_mode()
+                elif ev.type == pygame.KEYDOWN and ev.key == pygame.K_h:
+                    show_info = not show_info
                 elif ev.type == pygame.CONTROLLERDEVICEADDED:
                     pad = sdl_controller.Controller(ev.device_index)
                     pads[pad.as_joystick().get_instance_id()] = pad
@@ -302,15 +369,21 @@ def main():
 
             pad_names = ", ".join(p.name for p in pads.values()) or "none detected"
             first_pad = next(iter(pads.values()), None)
-            draw(screen, font, big_font, mode, left, right, tool, [
-                f"Hub: {'connected' if hub else 'not connected (--no-hub)'}",
+            cam_line = "Camera: off" if cam is None else \
+                f"Camera: {cam.status}" + (f"  {cam.fps:.0f} fps" if cam.status == "ok" else "")
+            status = [f"Hub: {'connected' if hub else 'not connected (--no-hub)'}", cam_line]
+            help_lines = [
                 f"Gamepad: {pad_names}",
                 f"Sticks: {pad_readout(first_pad)}" if first_pad else "Sticks: -",
                 "Keys: WASD/arrows drive, Shift fast, Q/E tool, Space stop",
-                "M or Start/Options: switch mode    Esc: quit",
-            ])
+                "M or Start/Options: switch mode   H: hide info   Esc: quit",
+            ]
+            draw(screen, font, big_font, cam, mode, left, right, tool,
+                 status + help_lines if show_info else status)
             clock.tick(60)
     finally:
+        if cam:
+            cam.stop()
         worker.stop()
         worker.join(timeout=2)
         pygame.quit()
