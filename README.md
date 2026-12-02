@@ -11,11 +11,16 @@ uv run drive.py --help     # all options
 
 | | Keyboard | Gamepad |
 |---|---|---|
-| Drive | WASD / arrows | Left stick (right stick X or D-pad also work) |
+| Drive (stick mode) | WASD / arrows | Left stick: up/down = forward/back, left/right = turn |
+| Drive (tank mode) | – | Left stick = left track, right stick = right track |
+| Drive (either mode) | – | D-pad |
 | Full speed | Shift | Right trigger |
 | Tool motor | Q / E | LB / RB |
 | Stop | Space | B |
-| Arcade / tank mode | – | Start or Y |
+| Switch stick / tank mode | M | Start / Options |
+
+Start in tank mode with `--mode tank`. The window shows the current mode and the raw
+stick values, so you can check the controller is being read.
 
 If a track runs the wrong way use `--invert-left` / `--invert-right`; if left and
 right are swapped use `--swap`. Set the hub address with `--mac` (`--mac ''` scans).

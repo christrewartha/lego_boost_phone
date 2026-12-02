@@ -16,13 +16,15 @@ Keyboard (the pygame window must have focus):
     Space               stop
     Esc                 quit
 
-Gamepad (Xbox / PlayStation / most others via SDL's controller mapping):
-    Left stick          drive (arcade: up = forward, sideways = turn)
-    Right stick X       turn (alternative to left stick X)
+Gamepad (Xbox / PlayStation / most others via SDL's controller mapping).
+Two driving modes, picked with --mode and switched live with Start/Options (or M):
+    stick   left stick only: up/down = forward/back, left/right = turn
+    tank    left stick up/down = left track, right stick up/down = right track
+Both modes:
+    D-pad               drive (digital)
     Right trigger       full speed
-    LB / RB             tool motor
-    Start (or Y)        toggle arcade <-> tank mode (tank: each stick drives one track)
-    B                   stop
+    LB / RB (L1 / R1)   tool motor
+    B (Circle)          stop
 """
 import argparse
 import logging
@@ -164,32 +166,50 @@ def read_keyboard():
     return float(throttle), float(turn), float(tool), bool(boost)
 
 
-def read_pad(pad, tank_mode):
+MODES = ("stick", "tank")
+
+
+def clamp(v):
+    return max(-1.0, min(1.0, v))
+
+
+def read_pad(pad, mode):
     """Returns (left, right, tool, boost) in -1..1."""
-    tool = float(pad.get_button(pygame.CONTROLLER_BUTTON_RIGHTSHOULDER)
-                 - pad.get_button(pygame.CONTROLLER_BUTTON_LEFTSHOULDER))
+    b = pad.get_button
+    tool = float(b(pygame.CONTROLLER_BUTTON_RIGHTSHOULDER) - b(pygame.CONTROLLER_BUTTON_LEFTSHOULDER))
     boost = pad.get_axis(pygame.CONTROLLER_AXIS_TRIGGERRIGHT) > 16000
-    if tank_mode:
+    # D-pad works the same in both modes: up/down = forward/back, left/right = turn
+    d_throttle = b(pygame.CONTROLLER_BUTTON_DPAD_UP) - b(pygame.CONTROLLER_BUTTON_DPAD_DOWN)
+    d_turn = b(pygame.CONTROLLER_BUTTON_DPAD_RIGHT) - b(pygame.CONTROLLER_BUTTON_DPAD_LEFT)
+    if d_throttle or d_turn:
+        left, right = arcade_mix(d_throttle, d_turn)
+    elif mode == "tank":
         left = -axis(pad, pygame.CONTROLLER_AXIS_LEFTY)
         right = -axis(pad, pygame.CONTROLLER_AXIS_RIGHTY)
-        return left, right, tool, boost
-    throttle = -axis(pad, pygame.CONTROLLER_AXIS_LEFTY)
-    lx = axis(pad, pygame.CONTROLLER_AXIS_LEFTX)
-    rx = axis(pad, pygame.CONTROLLER_AXIS_RIGHTX)
-    turn = lx if abs(lx) > abs(rx) else rx
-    # D-pad as digital fallback
-    throttle += pad.get_button(pygame.CONTROLLER_BUTTON_DPAD_UP) - pad.get_button(pygame.CONTROLLER_BUTTON_DPAD_DOWN)
-    turn += pad.get_button(pygame.CONTROLLER_BUTTON_DPAD_RIGHT) - pad.get_button(pygame.CONTROLLER_BUTTON_DPAD_LEFT)
-    left, right = arcade_mix(max(-1, min(1, throttle)), max(-1, min(1, turn)))
-    return left, right, tool, boost
+    else:  # "stick": everything on the left stick
+        throttle = -axis(pad, pygame.CONTROLLER_AXIS_LEFTY)
+        turn = axis(pad, pygame.CONTROLLER_AXIS_LEFTX)
+        left, right = arcade_mix(throttle, turn)
+    return clamp(left), clamp(right), tool, boost
+
+
+def pad_readout(pad):
+    """Raw stick values, so it's obvious whether the controller is sending anything."""
+    a = lambda which: pad.get_axis(which) / 32767
+    return (f"LX {a(pygame.CONTROLLER_AXIS_LEFTX):+.2f}  LY {a(pygame.CONTROLLER_AXIS_LEFTY):+.2f}   "
+            f"RX {a(pygame.CONTROLLER_AXIS_RIGHTX):+.2f}  RY {a(pygame.CONTROLLER_AXIS_RIGHTY):+.2f}")
 
 
 # ---------------------------------------------------------------------------- ui
 
-def draw(screen, font, left, right, tool, info_lines):
+def draw(screen, font, big_font, mode, left, right, tool, info_lines):
     screen.fill((24, 24, 28))
     w, h = screen.get_size()
-    mid = h // 2 - 20
+    title, desc = ("TANK MODE", "left stick = left track, right stick = right track") if mode == "tank" \
+        else ("STICK MODE", "left stick drives and steers")
+    screen.blit(big_font.render(title, True, (240, 200, 90)), (20, 12))
+    screen.blit(font.render(desc, True, (200, 180, 120)), (20, 36))
+    mid = 160
     for i, (label, v) in enumerate((("L", left), ("R", right), ("Tool", tool))):
         x = 60 + i * 110
         pygame.draw.rect(screen, (60, 60, 70), (x, mid - 100, 40, 200), 1)
@@ -216,7 +236,8 @@ def main():
     p.add_argument("--invert-left", action="store_true", help="reverse the left track")
     p.add_argument("--invert-right", action="store_true", help="reverse the right track")
     p.add_argument("--swap", action="store_true", help="swap motors A and B (if left/right are mixed up)")
-    p.add_argument("--tank", action="store_true", help="start the gamepad in tank mode")
+    p.add_argument("--mode", choices=MODES, default="stick",
+                   help="gamepad driving mode (switch live with Start/Options or M)")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args()
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
@@ -227,13 +248,19 @@ def main():
 
     pygame.init()
     sdl_controller.init()
-    screen = pygame.display.set_mode((420, 380))
+    screen = pygame.display.set_mode((520, 440))
     pygame.display.set_caption("Boost MTR drive" + (" (no hub)" if hub is None else ""))
     font = pygame.font.SysFont(None, 22)
+    big_font = pygame.font.SysFont(None, 24, bold=True)
     clock = pygame.time.Clock()
 
     pads = {}
-    tank_mode = args.tank
+    mode = args.mode
+
+    def toggle_mode():
+        nonlocal mode
+        mode = MODES[(MODES.index(mode) + 1) % len(MODES)]
+        log.info("Gamepad mode: %s", mode)
     try:
         running = True
         while running:
@@ -242,6 +269,8 @@ def main():
                     running = False
                 elif ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE:
                     running = False
+                elif ev.type == pygame.KEYDOWN and ev.key == pygame.K_m:
+                    toggle_mode()
                 elif ev.type == pygame.CONTROLLERDEVICEADDED:
                     pad = sdl_controller.Controller(ev.device_index)
                     pads[pad.as_joystick().get_instance_id()] = pad
@@ -250,10 +279,8 @@ def main():
                     pad = pads.pop(ev.instance_id, None)
                     if pad:
                         log.info("Gamepad disconnected: %s", pad.name)
-                elif ev.type == pygame.CONTROLLERBUTTONDOWN and ev.button in (
-                        pygame.CONTROLLER_BUTTON_START, pygame.CONTROLLER_BUTTON_Y):
-                    tank_mode = not tank_mode
-                    log.info("Gamepad mode: %s", "tank" if tank_mode else "arcade")
+                elif ev.type == pygame.CONTROLLERBUTTONDOWN and ev.button == pygame.CONTROLLER_BUTTON_START:
+                    toggle_mode()
 
             stop = pygame.key.get_pressed()[pygame.K_SPACE] or any(
                 pad.get_button(pygame.CONTROLLER_BUTTON_B) for pad in pads.values())
@@ -262,7 +289,7 @@ def main():
             left, right = arcade_mix(throttle, turn)
             # gamepad wins if it's giving any input
             for pad in pads.values():
-                pl, pr, pt, pb = read_pad(pad, tank_mode)
+                pl, pr, pt, pb = read_pad(pad, mode)
                 if pl or pr or pt:
                     left, right, tool, boost = pl, pr, pt, pb
                     break
@@ -273,11 +300,14 @@ def main():
                 left = right = tool = 0.0
             worker.set(left, right, tool)
 
-            pad_names = ", ".join(p.name for p in pads.values()) or "none"
-            draw(screen, font, left, right, tool, [
+            pad_names = ", ".join(p.name for p in pads.values()) or "none detected"
+            first_pad = next(iter(pads.values()), None)
+            draw(screen, font, big_font, mode, left, right, tool, [
                 f"Hub: {'connected' if hub else 'not connected (--no-hub)'}",
-                f"Gamepad: {pad_names}  [{'tank' if tank_mode else 'arcade'}]",
-                "WASD/arrows drive, Shift fast, Q/E tool, Space stop, Esc quit",
+                f"Gamepad: {pad_names}",
+                f"Sticks: {pad_readout(first_pad)}" if first_pad else "Sticks: -",
+                "Keys: WASD/arrows drive, Shift fast, Q/E tool, Space stop",
+                "M or Start/Options: switch mode    Esc: quit",
             ])
             clock.tick(60)
     finally:
